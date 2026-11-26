@@ -4,11 +4,13 @@
 //! test` starts one where there's none) and share with each other and with whatever else is on
 //! it. So they own no well-known names, and address each other by unique name.
 
+mod fake_logind;
 pub mod fake_userdb;
 mod properties;
 mod stubs;
 
 use crate::authority::{Authority, PATH};
+use fake_logind::{FakeLogind, FakeSession, FakeUser};
 use futures_util::StreamExt;
 use std::{
     fs,
@@ -17,15 +19,35 @@ use std::{
         unix::fs::MetadataExt,
     },
     pin::pin,
+    process,
 };
-use zbus::{Connection, connection, object_server::InterfaceRef};
+use zbus::{Connection, connection, names::BusName, object_server::InterfaceRef};
 use zbus_polkit::policykit1::AuthorityProxy;
 
-/// An authority served on the session bus, and a client connected to it.
+/// A uid other than the test's, of the users of the fake logind.
+pub const OTHER_UID: u32 = 4242;
+
+/// The pids that the fake logind counts processes of, other than the test's own, which no process
+/// can have, as they are above the kernel's limit: one in `c2`, and one under the manager of each
+/// user, outside their sessions.
+pub const PID_IN_C2: u32 = u32::MAX - 1;
+pub const PID_OF_OWN_USER: u32 = u32::MAX - 2;
+pub const PID_OF_OTHER_USER: u32 = u32::MAX - 3;
+
+/// An authority and a fake logind served on the session bus, and a client connected to them.
+///
+/// The fake logind has two sessions: `c1` of the test's user, which holds the test process and is
+/// its user's display session, and `c2` of [`OTHER_UID`], which holds [`PID_IN_C2`] and isn't its
+/// user's display session. The bus's process and [`PID_OF_OWN_USER`] are under the manager of the
+/// test's user, and [`PID_OF_OTHER_USER`] is under that of the other.
 pub struct Setup {
     pub client: Connection,
     pub authority: InterfaceRef<Authority>,
+    /// The name of the fake logind, to pass where logind's name goes.
+    pub logind: BusName<'static>,
     server: Connection,
+    /// Keeps the fake logind served.
+    _logind: Connection,
 }
 
 impl Setup {
@@ -39,10 +61,43 @@ impl Setup {
         let authority = server.object_server().interface(PATH).await.unwrap();
         let client = Connection::session().await.unwrap();
 
+        assert_ne!(own_uid(), OTHER_UID, "the test runs as the other user");
+        let logind = FakeLogind::new(
+            vec![
+                FakeSession {
+                    id: "c1",
+                    uid: own_uid(),
+                    pids: vec![process::id()],
+                },
+                FakeSession {
+                    id: "c2",
+                    uid: OTHER_UID,
+                    pids: vec![PID_IN_C2],
+                },
+            ],
+            vec![
+                FakeUser {
+                    uid: own_uid(),
+                    display: Some("c1"),
+                    pids: vec![bus_pid().await, PID_OF_OWN_USER],
+                },
+                FakeUser {
+                    uid: OTHER_UID,
+                    display: None,
+                    pids: vec![PID_OF_OTHER_USER],
+                },
+            ],
+        )
+        .serve()
+        .await
+        .unwrap();
+
         Self {
             client,
             authority,
+            logind: BusName::from(logind.unique_name().unwrap().to_owned()),
             server,
+            _logind: logind,
         }
     }
 
@@ -92,4 +147,12 @@ async fn changed_reaches_the_client() {
         .await
         .unwrap();
     changed.next().await.unwrap();
+}
+
+/// The pid of the session bus's process, the test's user's, which no session holds.
+async fn bus_pid() -> u32 {
+    let connection = Connection::session().await.unwrap();
+    let credentials = connection.peer_creds().await.unwrap();
+
+    credentials.process_id().expect("the bus gives no pid")
 }
