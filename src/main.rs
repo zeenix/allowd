@@ -4,6 +4,7 @@ mod authority;
 mod logind;
 mod proc;
 mod rules;
+mod subject;
 mod userdb;
 
 use authority::{Authority, NAME, PATH};

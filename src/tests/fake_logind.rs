@@ -1,6 +1,8 @@
 //! A fake logind, for the tests that need sessions and users.
 
-use zbus::{Connection, DBusError, ObjectPath, OwnedObjectPath, connection};
+use zbus::{
+    Connection, DBusError, ObjectPath, OwnedObjectPath, connection, fdo::DBusProxy, message::Header,
+};
 
 /// A fake logind, serving the sessions and users that it's given.
 pub struct FakeLogind {
@@ -61,7 +63,17 @@ impl FakeLogind {
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl FakeLogind {
-    async fn get_session(&self, id: &str) -> Result<OwnedObjectPath, LogindError> {
+    async fn get_session(
+        &self,
+        id: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<OwnedObjectPath, LogindError> {
+        if matches!(id, "" | "self" | "auto") {
+            return self
+                .callers_session(id == "auto", connection, &header)
+                .await;
+        }
         match self.sessions.iter().find(|session| session.id == id) {
             Some(session) => Ok(path(session_path(session.id))),
             None => Err(LogindError::NoSuchSession(format!("No session '{id}'"))),
@@ -102,6 +114,45 @@ impl FakeLogind {
             None => Err(LogindError::NoUserForPID(format!(
                 "PID {pid} does not belong to any logged in user or lingering user"
             ))),
+        }
+    }
+}
+
+impl FakeLogind {
+    /// The session of the caller of the call with the given header, as logind tells it for the
+    /// session ID `self`: the session that holds the caller's process or, with `display`, as for
+    /// `auto`, else the display session of the caller's user.
+    async fn callers_session(
+        &self,
+        display: bool,
+        connection: &Connection,
+        header: &Header<'_>,
+    ) -> Result<OwnedObjectPath, LogindError> {
+        let sender = header.sender().ok_or(zbus::Error::MissingField)?;
+        let credentials = DBusProxy::new(connection)
+            .await?
+            .get_connection_credentials(sender.into())
+            .await
+            .map_err(zbus::Error::from)?;
+        let own = credentials.process_id().and_then(|pid| {
+            self.sessions
+                .iter()
+                .find(|session| session.pids.contains(&pid))
+        });
+        let id = match own {
+            Some(session) => Some(session.id),
+            None if display => credentials
+                .unix_user_id()
+                .and_then(|uid| self.users.iter().find(|user| user.uid == uid))
+                .and_then(|user| user.display),
+            None => None,
+        };
+
+        match id {
+            Some(id) => Ok(path(session_path(id))),
+            None => Err(LogindError::NoSessionForPID(
+                "Caller does not belong to any known session".to_owned(),
+            )),
         }
     }
 }
