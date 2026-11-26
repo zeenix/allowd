@@ -1,6 +1,7 @@
 //! allowd, an authorization daemon that is compatible with polkit.
 
 mod authority;
+mod cookie;
 mod logind;
 mod proc;
 mod rules;
