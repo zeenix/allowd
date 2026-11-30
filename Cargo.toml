@@ -23,6 +23,7 @@ exclude = [
 
 [dependencies]
 futures-util = { version = "0.3.34", default-features = false }
+libc = "0.2.191"
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }
 tokio = { version = "1.54.1", features = ["macros", "rt"] }
 zbus = { version = "6.6", default-features = false, features = ["proxy", "service", "tokio"] }
