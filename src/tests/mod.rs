@@ -6,28 +6,34 @@
 
 mod agents;
 mod authentication;
+mod cancellation;
 mod checks;
 mod fake_logind;
 pub mod fake_userdb;
 mod properties;
-mod stubs;
 
 use crate::authority::{Authority, PATH, forget_departed};
 use fake_logind::{FakeLogind, FakeSession, FakeUser, Stall};
 use fake_userdb::{GroupRecord, UserRecord};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use std::{
+    fmt::Debug,
     fs,
+    future::poll_fn,
     os::{
         fd::{AsFd, OwnedFd},
         unix::fs::MetadataExt,
     },
     path::{Path, PathBuf},
-    pin::pin,
+    pin::{Pin, pin},
     process,
     sync::OnceLock,
+    task::{Context, Poll, Waker},
 };
-use zbus::{Connection, Message, fdo::DBusProxy, names::BusName, object_server::InterfaceRef};
+use zbus::{
+    Connection, MatchRule, Message, MessageStream, fdo::DBusProxy, message::Type, names::BusName,
+    object_server::InterfaceRef,
+};
 use zbus_polkit::policykit1::{AuthorityProxy, Subject};
 
 /// The uid that an authority under test trusts as root.
@@ -232,6 +238,49 @@ pub fn bus_name_subject(connection: &Connection) -> Subject<'static> {
     Subject::new_for_message_header(&call.header())
         .unwrap()
         .try_into_owned()
+        .unwrap()
+}
+
+/// Runs `check` until `until` is done, which must be before the check ends, and tells what `until`
+/// came to.
+pub async fn while_checking<F, U>(mut check: Pin<&mut F>, until: U) -> U::Output
+where
+    F: Future,
+    F::Output: Debug,
+    U: Future,
+{
+    let mut until = pin!(until);
+    poll_fn(|cx| {
+        if let Poll::Ready(result) = check.as_mut().poll(cx) {
+            panic!("the check ended first: {result:?}");
+        }
+
+        until.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// The next item of `stream`, if it's there already.
+pub fn next_now<S>(stream: Pin<&mut S>) -> Option<S::Item>
+where
+    S: Stream,
+{
+    match stream.poll_next(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(item) => item,
+        Poll::Pending => None,
+    }
+}
+
+/// The calls of the method `member`, as they reach `connection`.
+pub async fn calls(connection: &Connection, member: &'static str) -> MessageStream {
+    let rule = MatchRule::builder()
+        .msg_type(Type::MethodCall)
+        .member(member)
+        .build()
+        .unwrap();
+
+    MessageStream::for_match_rule(rule, connection, None)
+        .await
         .unwrap()
 }
 
