@@ -588,6 +588,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_process_that_is_still_there_is_unchanged() {
+        assert_eq!(ensure_unchanged(&process_with(process::id())), Ok(()));
+    }
+
+    #[test]
+    fn a_process_whose_pid_has_another_start_time_has_been_replaced() {
+        let pid = process::id();
+        let process = Process {
+            pid,
+            start_time: proc::start_time(pid).unwrap() + 1,
+        };
+
+        assert_eq!(
+            ensure_unchanged(&process),
+            Err(failed(&format!("process with PID {pid} has been replaced")))
+        );
+    }
+
+    #[test]
+    fn a_process_that_has_gone_is_not_found() {
+        let pid = u32::MAX;
+        let process = Process { pid, start_time: 1 };
+
+        assert_eq!(
+            ensure_unchanged(&process),
+            Err(failed(&format!("Process with PID {pid} not found")))
+        );
+    }
+
     #[tokio::test]
     async fn a_process_without_uid_fails() {
         let setup = Setup::new(Root::Me).await;

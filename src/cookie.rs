@@ -21,6 +21,13 @@ impl fmt::Debug for Cookie {
     }
 }
 
+/// Whether `digits` are the cookie's, as agents get them: all 32, byte for byte.
+impl PartialEq<str> for Cookie {
+    fn eq(&self, digits: &str) -> bool {
+        self.0 == *digits.as_bytes()
+    }
+}
+
 impl Cookie {
     /// A new cookie, of 16 bytes from `/dev/urandom`.
     ///
@@ -119,6 +126,24 @@ mod tests {
             Cookie::read_from(random.as_slice()).unwrap().as_str(),
             "0123456789abcdeffedcba9876543210"
         );
+    }
+
+    #[test]
+    fn a_cookie_equals_its_own_digits_alone() {
+        let cookie = Cookie::read_from([0xab; 16].as_slice()).unwrap();
+        let digits = cookie.as_str();
+
+        assert!(cookie == *digits);
+        // Not a prefix of them, nor more than them, nor them in uppercase.
+        let others = [
+            "",
+            &digits[..31],
+            &format!("{digits}a"),
+            &digits.to_uppercase(),
+        ];
+        for other in others {
+            assert!(cookie != *other, "{other}");
+        }
     }
 
     #[test]
