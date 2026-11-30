@@ -36,8 +36,9 @@ gets a root shell's `id` output.
   the agent of the subject's logind session, else a fallback agent, which allowd also asks where
   the subject has no session.
 - Hard-coded rules: uid 0 is authorized; everyone else has to authenticate as an administrator,
-  the administrators being root and the members of the `wheel` and `sudo` groups (the admin groups
-  of polkit's default rules on Fedora, and on Debian and Ubuntu).
+  as polkit's default rules have it: a member of the `wheel` group (polkit's administrators' group
+  on most distributions), or of the `sudo` group (Debian's and Ubuntu's) where there's no `wheel`,
+  and root where the group has no members.
 - The security checks polkitd makes: who may check on behalf of whom, who may register an agent
   for what, and who may answer for an authentication, with which cookie and identity.
 - Few allocations (see [Allocations](#allocations)).
@@ -64,8 +65,7 @@ gets a root shell's `id` output.
 - No rule may authorize a non-root subject without authentication: while allowd runs, it is the
   system's authority, and a permissive dummy would hand every local user systemd, udisks,
   NetworkManager and so on.
-- No new runtime crates beyond what zbus_polkit brings (`static_assertions`), and `futures-util`
-  with `default-features = false`, which brings `futures-util` and `futures-task`.
+- No new runtime crates beyond those of the [dependency table](#constraints).
 
 ## Constraints
 
@@ -77,8 +77,12 @@ gets a root shell's `id` output.
   | zbus_polkit 7.1, `default-features = false`, `tokio` | `static_assertions` |
   | futures-util 0.3.34, `default-features = false` | `futures-util`, `futures-task` |
   | dev: zbus_polkit `agent` | none |
+  | libc 0.2, for Linux's `PIDFD_GET_INFO` ioctl | none |
+  | zlink 0.9 (`proxy`, `tokio`, `tracing`), for userdb | 19: zlink's 5, `serde_json`, `tracing`, … |
+  | serde 1, `derive`, for zlink's replies | none |
+  | dev: zlink `service`, for a fake userdb | `zlink-idl` |
 
-  `/proc`, `/etc/group`, `/etc/passwd` and `/dev/urandom` are read through std.
+  `/proc` and `/dev/urandom` are read through std.
 - The tests need a session bus, as zbus's do: a desktop session has one,
   `dbus-run-session -- cargo test` starts one elsewhere, and CI runs the tests that way, as zbus's
   CI does. The tests run in parallel on that one bus, next to whatever else is on it, so they own
@@ -164,6 +168,7 @@ connection to the bus. Until then, it forgets the agents of the names that leave
 
 - **Authority**: the interface, wiring the parts below together. It holds the uid it trusts as
   root (0, except in tests), the bus name it reaches logind at (`org.freedesktop.login1`, except
+  in tests), the socket it reaches userdb at (`/run/systemd/userdb/io.systemd.Multiplexer`, except
   in tests) and the shared state, and makes its lookups on the bus it's served on.
 - **Credentials and subjects**: the caller, and a subject, resolved to the uid of its user and,
   where there is one, its process:
@@ -172,9 +177,11 @@ connection to the bus. Until then, it forgets the agents of the names that leave
     looks a missing or -1 uid up in `/proc` for a pid, allowd refuses such a subject: the uid that
     its process has then is no word of a client's, but whatever a setuid program may have set it
     to since:
-    - with a pidfd: the pid from `/proc/self/fdinfo/<fd>`, then the reads below, then a check
-      that the pidfd still names that process; a start time passed with it is ignored, as in
-      polkitd;
+    - with a pidfd: the pid, then the reads below, then a check that the pidfd still names that
+      process; a start time passed with it is ignored, as in polkitd. The pid comes from Linux's
+      `PIDFD_GET_INFO` ioctl, from 6.13 on, and before from `/proc/self/fdinfo/<fd>`, with a
+      warning the first time: anyone with a copy of the pidfd can slow that read down by taking
+      file locks on it, which polkitd, reading the fdinfo, is open to;
     - with a pid: a start time the caller passed must match `/proc/<pid>/stat` ("process with
       PID … has been replaced" otherwise), and one it didn't pass (0) is read from there.
 
@@ -199,12 +206,18 @@ connection to the bus. Until then, it forgets the agents of the names that leave
   is `GetSessionByPID`, else the display session of the user that `GetUserByPID` gives, by the
   session or user manager that the process runs under, whatever its uid, as polkitd does through
   libsystemd. Sessions are compared by object path.
+- **Users and groups**: a minimal client of userdb, systemd's user and group database, over
+  Varlink (zlink), at the socket the Authority holds: `GetUserRecord`, `GetGroupRecord` and
+  `GetMemberships`. userdbd's multiplexer answers for every database (`/etc/passwd` and
+  `/etc/group`, systemd-homed, and NSS's, such as LDAP), where polkitd asks NSS.
 - **Rules**: `uid 0 → authorized` unless `ALWAYS_CHECK`, with which root is treated like everyone
   else; anything else is a challenge for administrator authentication. The administrators are
-  `unix-user:0` and the members of `wheel` and `sudo` in `/etc/group`, mapped to uids through
-  `/etc/passwd`, read afresh for each authentication: without either group, root alone, and a
-  member without a passwd entry is skipped. The subject's own user is offered only if it's an
-  administrator.
+  those of polkit's default rules, looked up afresh for each authentication: the members of the
+  administrators' group, which is `wheel` if there's one, else `sudo` (polkit picks one of the two
+  when it's built, by distribution), but root and those who aren't users, with the subject's user
+  first if the group is its primary one, unless it's root; root, if they're none. Root, too, where
+  userdbd doesn't run, with a warning the first time. The subject's own user is offered only if
+  it's an administrator.
 - **Agents**: the registry, the choice of agent for a subject, and the authentications in
   progress, each with its cookie, the identities offered (which the responses are checked
   against) and the uid of the agent's user. An agent's user is that of the subject it registered
@@ -238,7 +251,8 @@ Errors are `policykit1::Error` variants, with polkitd's messages where it has on
   5. A root subject (for a `unix-process`, by the uid its caller passed) is authorized, unless the
      caller passed `ALWAYS_CHECK`: `(true, false, {})`.
   6. Otherwise, without `ALLOW_USER_INTERACTION`, or without an agent for the subject, it's a
-     challenge: `(false, true, {})`.
+     challenge: `(false, true, details)`, where `details` are, as from polkitd, the check's own,
+     with `polkit.result = "auth_admin"`, what the rules come to.
   7. Otherwise the agent is asked: `BeginAuthentication` with the action ID, the message, the icon
      name, `polkit.caller-pid` and `polkit.subject-pid` as details, a cookie, and the
      administrators as identities. The message is the details' `polkit.message` with `$(key)`
@@ -246,9 +260,10 @@ Errors are `policykit1::Error` variants, with polkitd's messages where it has on
      `polkit.icon_name`, else none.
   8. If `BeginAuthentication` returned successfully, a valid response for the cookie came in
      before it did, and the agent was still registered when it returned, the result is
-     `(true, false, {})`. Otherwise it's `(false, false, {})`, with `polkit.dismissed = "true"`
-     if the agent returned `Cancelled`; any other error of the agent's, its absence from the bus
-     included, also ends there, as in polkitd.
+     `(true, false, details)`, with the `details` of step 6. Otherwise it's
+     `(false, false, details)`, with `polkit.dismissed = "true"` too if the agent returned
+     `Cancelled`; any other error of the agent's, its absence from the bus included, also ends
+     there, as in polkitd.
 
   A check that is cancelled before it ends fails with `Cancelled`, even after a valid response,
   where polkitd replies `(false, false, {})`. The checks of callers that leave the bus aren't
@@ -291,8 +306,8 @@ Errors are `policykit1::Error` variants, with polkitd's messages where it has on
 
 - Method arguments borrow from the message: `Subject<'_>`, `Identity<'_>`, `&str`, and
   `HashMap<&str, &str>` for details, which allocates only when the caller passes some.
-- Replies are built from borrowed or static data; most results have empty details, which don't
-  allocate.
+- Replies are built from borrowed or static data, but for the details of results for subjects
+  that have to authenticate: the check's, owned, and `polkit.result`.
 - `/proc` files are read into stack buffers; cookies are fixed-size arrays.
 - State that outlives a call is owned: agent registrations, cancellation IDs, the authentications
   in progress.
@@ -301,14 +316,17 @@ Errors are `policykit1::Error` variants, with polkitd's messages where it has on
 
 ### Tests
 
-- Unit tests for the parsers (`/proc`, `/etc/group`, `/etc/passwd`), the decision of who may check
-  for whom, the rules, cookies, message expansion, and the process of a bus name's credentials,
-  with a `ProcessFD` and with a `ProcessID` alone (a test machine's bus gives one or the other).
+- Unit tests for the parsers of `/proc`, the decision of who may check for whom, the rules and
+  the userdb client against fake userdbs (zlink services on sockets of their own), cookies,
+  message expansion, and the process of a bus name's credentials, with a `ProcessFD` and with a
+  `ProcessID` alone (a test machine's bus gives one or the other).
 - End-to-end tests on the session bus, which they expect to be there, and which the tests running
   in parallel share, so nothing in them owns a well-known name. Each test has its own
   connections to it:
   - the authority's, reached at its unique name, which forgets the agents that leave;
   - a fake logind's, whose unique name the authority is given as logind's;
+  - a fake userdb's socket, which the authority is given as userdb's, and whose administrators'
+    group has no members, so that root alone is an administrator;
   - the test's own, with zbus_polkit's `AuthorityProxy` and `Agent`.
 - The authority trusts the test's own uid as root, or no uid at all, for the checks that non-root
   callers fail. The test process plays every caller (the checker, the agents and the helper), so
@@ -345,7 +363,9 @@ Written by Claude in commits of their own, and listed in the pull request for hu
 - cookie generation;
 - the uid allowd trusts as root, which only tests set to anything but 0;
 - the bus name allowd reaches logind at, which only tests set to anything but
-  `org.freedesktop.login1`.
+  `org.freedesktop.login1`;
+- the lookup of the administrators, and the socket allowd reaches userdb at, which only tests set
+  to anything but `/run/systemd/userdb/io.systemd.Multiplexer`.
 
 ## Left to the builder
 
