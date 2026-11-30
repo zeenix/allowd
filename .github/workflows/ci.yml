@@ -28,6 +28,10 @@ jobs:
           sudo apt-get install -y dbus
       - name: Run the tests
         run: dbus-run-session --config-file .github/dbus-session.conf -- cargo --locked test
+      # The tests turn on the features that only the dev-dependencies ask for, such as zbus_polkit's
+      # `agent`, which a build for users goes without.
+      - name: Build as users do
+        run: cargo --locked build
 
   msrv:
     runs-on: ubuntu-latest
