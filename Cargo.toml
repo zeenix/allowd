@@ -26,9 +26,11 @@ futures-util = { version = "0.3.34", default-features = false }
 tokio = { version = "1.54.1", features = ["macros", "rt"] }
 zbus = { version = "6.6", default-features = false, features = ["proxy", "service", "tokio"] }
 zbus_polkit = { version = "7.1", default-features = false, features = ["tokio"] }
+zlink = { version = "0.9.1", default-features = false, features = ["proxy", "tokio", "tracing"] }
 
 [dev-dependencies]
 zbus_polkit = { version = "7.1", default-features = false, features = ["agent"] }
+zlink = { version = "0.9.1", default-features = false, features = ["service"] }
 
 [profile.release]
 lto = "fat"
