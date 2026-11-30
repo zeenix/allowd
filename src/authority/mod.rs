@@ -1,34 +1,60 @@
 //! The `org.freedesktop.PolicyKit1.Authority` interface.
 
+mod agents;
+
 use crate::{
+    logind,
     rules::{self, Verdict},
-    subject::{self, Resolved},
+    subject::{self, Caller, Resolved},
 };
-use std::collections::HashMap;
+use agents::{Agents, Registration, Scope};
+use futures_util::StreamExt;
+use std::{collections::HashMap, pin::pin};
 use zbus::{
-    Connection, ObjectPath, Str, Variant,
+    Connection, ObjectPath, OwnedObjectPath, Str, Variant,
+    fdo::{DBusProxy, NameOwnerChanged, NameOwnerChangedStream},
     message::Header,
-    names::{BusName, WellKnownName},
-    object_server::SignalEmitter,
+    names::{BusName, UniqueName, WellKnownName},
+    object_server::{InterfaceRef, SignalEmitter},
 };
 use zbus_polkit::policykit1::{
-    ActionDescription, AuthorityFeatures, AuthorizationResult, CheckAuthorizationFlags, Error,
-    Identity, ImplicitAuthorization, Subject, TemporaryAuthorization,
+    ActionDescription, AuthenticationAgentProxy, AuthorityFeatures, AuthorizationResult,
+    CheckAuthorizationFlags, Error, Identity, ImplicitAuthorization, Subject,
+    TemporaryAuthorization,
 };
 
 /// The authority, as polkit's clients see it.
+///
+/// Nothing may lock it for writing, with a method or property setter that takes `&mut self`, or
+/// with [`InterfaceRef::get_mut`]. Each method call holds a read lock until it returns, which a
+/// call that waits for an agent does late. A writer would wait for that call, and the readers
+/// after the writer for the writer, [`forget_departed`] among them. Its connection would then
+/// stop reading, once it holds as many departures as it queues, and the call would never get
+/// what it waits for.
 pub struct Authority {
     /// The uid that is trusted as root.
     root: u32,
     /// The name that logind is reached at.
     logind: BusName<'static>,
+    /// The registered authentication agents.
+    agents: Agents,
 }
 
 impl Authority {
     /// An authority that trusts `root` as the uid of root, and reaches logind at `logind`: 0 and
-    /// [`logind::NAME`](crate::logind::NAME), except in tests.
+    /// [`logind::NAME`], except in tests.
     pub fn new(root: u32, logind: BusName<'static>) -> Self {
-        Self { root, logind }
+        Self {
+            root,
+            logind,
+            agents: Agents::default(),
+        }
+    }
+
+    /// Forgets the authentication agents of the connection with the unique name `name`, which has
+    /// left the bus, and tells whether it had any.
+    pub fn forget(&self, name: &UniqueName<'_>) -> bool {
+        self.agents.forget(name)
     }
 }
 
@@ -152,32 +178,65 @@ impl Authority {
         let _ = id;
     }
 
-    /// Registers the caller's authentication agent, at `object_path`, for `subject`: any
-    /// registration is accepted, and no agent is ever asked to authenticate anyone.
+    /// Registers the caller's authentication agent, at `object_path`, for `subject`.
+    ///
+    /// The subject must be a process, or the caller's session (see `callers_session`). Root may
+    /// register for a subject of any user; anyone else only for one of its own user, and a process
+    /// must still run as the uid passed with it. A subject can have one agent.
     async fn register_authentication_agent(
         &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         subject: Subject<'_>,
         locale: &str,
         object_path: &str,
-    ) {
-        let _ = (subject, locale, object_path);
+    ) -> Result<(), Error> {
+        // The messages to agents are in English alone.
+        let _ = locale;
+
+        self.register_agent(&header, &emitter, &subject, object_path, false)
+            .await
     }
 
-    /// Same as `RegisterAuthenticationAgent`, with `options`.
+    /// Same as `RegisterAuthenticationAgent`, with `options`: a `fallback` that is `true` has the
+    /// agent authenticate only where no other agent is registered.
     async fn register_authentication_agent_with_options(
         &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         subject: Subject<'_>,
         locale: &str,
         object_path: &str,
         options: HashMap<&str, Variant<'_>>,
-    ) {
-        let _ = (subject, locale, object_path, options);
+    ) -> Result<(), Error> {
+        // The messages to agents are in English alone.
+        let _ = locale;
+
+        self.register_agent(&header, &emitter, &subject, object_path, fallback(&options))
+            .await
     }
 
-    /// Unregisters the caller's authentication agent at `object_path` for `subject`: any
-    /// unregistration is accepted, as any registration is.
-    async fn unregister_authentication_agent(&self, subject: Subject<'_>, object_path: &str) {
-        let _ = (subject, object_path);
+    /// Unregisters the caller's authentication agent at `object_path` for `subject`, which the
+    /// caller must be allowed to register an agent for.
+    ///
+    /// The agent is unregistered once the checks pass, even if `Changed` can't be emitted then.
+    async fn unregister_authentication_agent(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        subject: Subject<'_>,
+        object_path: &str,
+    ) -> Result<(), Error> {
+        let connection = emitter.connection();
+        let caller = subject::caller(connection, &header).await?;
+        let (scope, _) = self.agent_scope(connection, &caller, &subject).await?;
+        // allowd authenticates through no agent, so the agent has no authentications to cancel.
+        let _ = self.agents.unregister(&scope, &caller.name, object_path)?;
+        // The registry has changed whether the signal goes out or not, so failing the call would
+        // tell the caller otherwise.
+        let _ = Self::changed(&emitter).await;
+
+        Ok(())
     }
 
     /// Takes the word of polkit's helper that the user of an authentication agent authenticated
@@ -233,7 +292,8 @@ impl Authority {
         AuthorityFeatures::empty()
     }
 
-    /// Emitted when the actions or the authorizations change.
+    /// Emitted when the actions or the authorizations change, and when an authentication agent
+    /// registers, unregisters or leaves the bus.
     #[zbus(signal)]
     pub async fn changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
@@ -245,6 +305,229 @@ pub const PATH: ObjectPath<'static> =
 /// The well-known name that the authority owns on the system bus.
 pub const NAME: WellKnownName<'static> =
     WellKnownName::from_static_str_unchecked("org.freedesktop.PolicyKit1");
+
+/// Forgets the authentication agents of the connections that leave the bus, as `departures`
+/// tells, emitting `Changed` from `authority` for each connection that had any.
+///
+/// `departures` is best matched on an empty new owner
+/// (`receive_name_owner_changed_with_args(&[(2, "")])`), so that the bus only sends the names
+/// that leave.
+///
+/// Runs until `departures` ends, as when its connection closes, until a signal in it doesn't
+/// decode, or until emitting `Changed` fails, which only a broken connection makes it do. It's to
+/// run from the moment that the departures are asked for: until they're taken, the connection holds
+/// only so many of them, and then stops reading. For the same reason, it reads `authority` through
+/// [`InterfaceRef::get`], for which no writer may be waiting (see [`Authority`]).
+pub async fn forget_departed(
+    departures: NameOwnerChangedStream,
+    authority: &InterfaceRef<Authority>,
+) -> zbus::Result<()> {
+    let mut departures = pin!(departures);
+
+    while let Some(signal) = departures.next().await {
+        let Some(name) = departed(&signal)? else {
+            continue;
+        };
+        let forgot = authority.get().await.forget(&name);
+        if forgot {
+            Authority::changed(authority.signal_emitter()).await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// The unique name of the connection that left the bus, if `signal`, of a name that left, tells
+/// of one.
+///
+/// A unique name leaves with its connection, while a well-known name only leaves its owner, which
+/// may stay.
+fn departed(signal: &NameOwnerChanged) -> zbus::Result<Option<UniqueName<'_>>> {
+    let args = signal.args()?;
+    let (BusName::Unique(name), None) = (args.name, args.new_owner.as_ref()) else {
+        return Ok(None);
+    };
+
+    Ok(Some(name))
+}
+
+impl Authority {
+    /// Registers the authentication agent of the caller of the call with `header`, at
+    /// `object_path`, for `subject`, and emits `Changed` through `emitter`.
+    ///
+    /// The agent stays registered, and the call succeeds, even if `Changed` can't be emitted, as
+    /// for an unregistration.
+    ///
+    /// `fallback` is whether the agent is only to authenticate where no other agent is
+    /// registered. The checks are polkitd's, in its order.
+    async fn register_agent(
+        &self,
+        header: &Header<'_>,
+        emitter: &SignalEmitter<'_>,
+        subject: &Subject<'_>,
+        object_path: &str,
+        fallback: bool,
+    ) -> Result<(), Error> {
+        let connection = emitter.connection();
+        let caller = subject::caller(connection, header).await?;
+        let (scope, uid) = self.agent_scope(connection, &caller, subject).await?;
+        let Ok(path) = ObjectPath::try_from(object_path) else {
+            // polkitd tells of an agent already registered for the subject first.
+            self.agents.ensure_vacant(&scope)?;
+
+            return Err(Error::Failed(
+                format!("Invalid object path '{object_path}'").into(),
+            ));
+        };
+        let path = path.into_owned();
+        // Built before the registration, which checks for another agent and inserts this one
+        // under one lock, with no `.await` in between.
+        let proxy = AuthenticationAgentProxy::builder(connection)
+            .destination(caller.name.clone())
+            .path(path.clone())
+            .build()
+            .await?;
+        // The agent is inserted first, and only then is the bus asked whether the caller is still
+        // on it. Asked before, the bus could tell that it is, and then of a departure that
+        // `forget_departed` handles before the insertion, which would then stay.
+        let registration = self.agents.register(
+            scope,
+            caller.name.clone(),
+            path.into(),
+            uid,
+            fallback,
+            proxy,
+        )?;
+        self.withdraw_if_gone(connection, registration, &caller.name)
+            .await?;
+        // The registry has changed whether the signal goes out or not, as for an unregistration.
+        let _ = Self::changed(emitter).await;
+
+        Ok(())
+    }
+
+    /// The scope of the authentication agent that `caller` registers or unregisters for
+    /// `subject` (a process, or the caller's session, see `callers_session`), and the uid of the
+    /// subject's user, which the agent is for.
+    ///
+    /// Root may register for a subject of any user; anyone else only for one of its own user
+    /// whose uid matches. The agent is for the subject's user, as in polkitd, rather than for the
+    /// caller's: pkexec registers its own agent as root, for the process of the user that runs
+    /// it.
+    async fn agent_scope(
+        &self,
+        connection: &Connection,
+        caller: &Caller,
+        subject: &Subject<'_>,
+    ) -> Result<(Scope, u32), Error> {
+        let (resolved, scope) = match subject.kind() {
+            "unix-session" => {
+                // Root's agent too is for its own session alone.
+                let own = self.callers_session(connection, caller).await?;
+                // The caller's own session resolves, so one that doesn't, such as one that logind
+                // doesn't know, is another session too, as polkitd tells it.
+                let resolved = subject::resolve(connection, &self.logind, subject).await;
+                let resolved = match resolved {
+                    Ok(resolved) if resolved.session.as_ref() == Some(&own) => resolved,
+                    _ => {
+                        return Err(Error::Failed(
+                            "Passed session and the session the caller is in differs. They must \
+                             be equal for now."
+                                .into(),
+                        ));
+                    }
+                };
+
+                (resolved, Scope::Session(own))
+            }
+            "unix-process" => {
+                let resolved = subject::resolve(connection, &self.logind, subject).await?;
+                // A `unix-process` subject resolves with its process.
+                let Some(process) = resolved.process else {
+                    return Err(Error::Failed("Process not found".into()));
+                };
+
+                (resolved, Scope::Process(process))
+            }
+            "system-bus-name" => {
+                return Err(Error::Failed(
+                    "Only unix-process and unix-session subjects can be used for authentication \
+                     agents."
+                        .into(),
+                ));
+            }
+            kind => return Err(subject::unknown_kind(kind)),
+        };
+        if caller.uid != self.root && (resolved.uid != caller.uid || !resolved.uid_matches) {
+            return Err(Error::Failed(
+                "User of caller and user of subject differs.".into(),
+            ));
+        }
+
+        Ok((scope, resolved.uid))
+    }
+
+    /// The session of the process of `caller`, as logind tells it: the one that it's in, else its
+    /// user's display session (see [`logind::session_of_process`]).
+    ///
+    /// A caller whose process has gone is in none, and so is one whose session logind can't
+    /// tell, as for polkitd.
+    async fn callers_session(
+        &self,
+        connection: &Connection,
+        caller: &Caller,
+    ) -> Result<OwnedObjectPath, Error> {
+        let session = match caller.process {
+            Some(process) => {
+                let session = logind::session_of_process(connection, &self.logind, process.pid)
+                    .await
+                    .ok()
+                    .flatten();
+                // logind looked the session up by the pid, which another process can have taken
+                // since the caller was resolved, and that process's session isn't the caller's.
+                session.filter(|_| subject::ensure_unchanged(&process).is_ok())
+            }
+            None => None,
+        };
+
+        session.ok_or_else(|| Error::Failed("Cannot determine session the caller is in".into()))
+    }
+
+    /// Withdraws `registration`, which the connection with the unique name `owner` made, and
+    /// fails, if that connection has left the bus.
+    ///
+    /// A connection can leave while its agent registers, and its departure be handled before its
+    /// agent is in, which would then stay. Asked after that, the bus either tells that the
+    /// connection has left, or tells of its departure after it answers, for [`forget_departed`]
+    /// to handle.
+    async fn withdraw_if_gone(
+        &self,
+        connection: &Connection,
+        registration: Registration,
+        owner: &UniqueName<'_>,
+    ) -> Result<(), Error> {
+        let on_bus = on_bus(connection, owner).await;
+        if let Ok(true) = on_bus {
+            return Ok(());
+        }
+        // Whatever the failure, the agent of a call that fails isn't registered.
+        self.agents.withdraw(registration);
+        on_bus?;
+
+        Err(Error::Failed("The caller left the bus".into()))
+    }
+}
+
+/// Whether the connection with the unique name `name` is on the bus that `connection` is on.
+async fn on_bus(connection: &Connection, name: &UniqueName<'_>) -> Result<bool, Error> {
+    let on_bus = DBusProxy::new(connection)
+        .await?
+        .name_has_owner(name.into())
+        .await
+        .map_err(zbus::Error::from)?;
+
+    Ok(on_bus)
+}
 
 /// Whether a caller with the given uid may check for `subject`, passing details if `has_details`.
 ///
@@ -282,6 +565,15 @@ fn result_details(details: &HashMap<&str, &str>) -> HashMap<Str<'static>, Str<'s
     result
 }
 
+/// Whether the `options` of an authentication agent's registration make it a fallback agent: a
+/// `fallback` that is `true`.
+///
+/// A `fallback` of any other type is no fallback, as for polkitd, and no other option means
+/// anything.
+fn fallback(options: &HashMap<&str, Variant<'_>>) -> bool {
+    matches!(options.get("fallback"), Some(Variant::Bool(true)))
+}
+
 /// polkitd's error for a response for an authentication with a cookie that it doesn't know.
 fn no_session_for_cookie() -> Error {
     Error::Failed("No session for cookie".into())
@@ -307,9 +599,13 @@ const VENDOR_URL: Str<'static> =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{Root, Setup, own_uid};
+    use crate::{
+        proc,
+        subject::{Caller, Process},
+        tests::{OTHER_UID, Root, Setup, own_uid},
+    };
     use std::process;
-    use zbus::Message;
+    use zbus::{Message, ObjectPath, Variant};
 
     #[tokio::test]
     async fn a_check_without_a_sender_fails() {
@@ -335,6 +631,233 @@ mod tests {
             .await;
 
         assert_eq!(result, Err(Error::Failed("The call has no sender".into())));
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_the_callers_for_its_subjects_user() {
+        // Root, for its process passed with another user's uid: the agent is for that user, as in
+        // polkitd, where pkexec registers its own agent as root for the user that runs it.
+        let setup = Setup::new(Root::Me).await;
+        let proxy = setup.proxy().await;
+        let subject =
+            Subject::new_for_pid(process::id(), None, Some(OTHER_UID.cast_signed())).unwrap();
+        let options = HashMap::from([("fallback", Variant::from(true))]);
+        proxy
+            .register_authentication_agent_with_options(&subject, "", AGENT_PATH.as_str(), &options)
+            .await
+            .unwrap();
+        let session = Subject::new_for_unix_session("c1");
+        proxy
+            .register_authentication_agent(&session, "", AGENT_PATH.as_str())
+            .await
+            .unwrap();
+        let process = Process {
+            pid: process::id(),
+            start_time: proc::start_time(process::id()).unwrap(),
+        };
+        let c1 = ObjectPath::try_from(C1).unwrap();
+
+        let authority = setup.authority.get().await;
+        let by_process = authority.agents.for_process(&process).unwrap();
+        let by_session = authority.agents.for_session(&c1).unwrap();
+
+        // Each is reached at the caller's name, at the path that it registered. The session is the
+        // test's user's.
+        let client = setup.client.unique_name().unwrap();
+        let cases = [
+            (by_process, OTHER_UID, true),
+            (by_session, own_uid(), false),
+        ];
+        for (picked, uid, fallback) in cases {
+            assert_eq!(picked.proxy.inner().destination().as_str(), client.as_str());
+            assert_eq!(*picked.proxy.inner().path(), AGENT_PATH);
+            assert_eq!(picked.uid, uid);
+            assert_eq!(picked.fallback, fallback);
+        }
+    }
+
+    #[test]
+    fn a_connection_departs_with_its_unique_name_alone() {
+        // What the bus tells when a connection leaves, when one releases a well-known name,
+        // which leaves the connection on the bus, and when a connection arrives.
+        let cases = [
+            (":1.42", ":1.42", "", Some(":1.42")),
+            ("org.example.Agent", ":1.42", "", None),
+            (":1.42", "", ":1.42", None),
+        ];
+
+        for (name, old_owner, new_owner, expected) in cases {
+            let message = Message::signal(
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+            )
+            .build(&(name, old_owner, new_owner))
+            .unwrap();
+            let signal = NameOwnerChanged::from_message(message).unwrap();
+
+            let departed = departed(&signal).unwrap();
+
+            assert_eq!(departed.as_deref(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_true_boolean_makes_a_fallback() {
+        let cases = [
+            (Some(Variant::from(true)), true),
+            (Some(Variant::from(false)), false),
+            (None, false),
+            (Some(Variant::from("true")), false),
+            (Some(Variant::from(1u32)), false),
+            // A boolean in a variant isn't one, as GLib looks it up for polkitd.
+            (Some(Variant::Variant(Box::new(Variant::from(true)))), false),
+        ];
+
+        for (value, expected) in cases {
+            let options = HashMap::from_iter(value.map(|value| ("fallback", value)));
+
+            assert_eq!(fallback(&options), expected, "{options:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_without_a_process_is_in_no_session() {
+        let setup = Setup::new(Root::Me).await;
+        let authority = Authority::new(own_uid(), setup.logind.clone());
+        // Though its user has a display session.
+        let caller = Caller {
+            uid: own_uid(),
+            process: None,
+            name: setup.client.unique_name().unwrap().clone(),
+        };
+
+        let session = authority.callers_session(&setup.client, &caller).await;
+
+        assert_eq!(session, Err(no_session()));
+    }
+
+    #[tokio::test]
+    async fn a_caller_outside_sessions_and_displays_is_in_no_session() {
+        let setup = Setup::new(Root::Me).await;
+        let authority = Authority::new(own_uid(), setup.logind.clone());
+        // A process that no session holds, of a user without a display session.
+        let caller = Caller {
+            uid: OTHER_UID,
+            process: Some(Process {
+                pid: u32::MAX,
+                start_time: 1,
+            }),
+            name: setup.client.unique_name().unwrap().clone(),
+        };
+
+        let session = authority.callers_session(&setup.client, &caller).await;
+
+        assert_eq!(session, Err(no_session()));
+    }
+
+    #[tokio::test]
+    async fn a_user_may_not_register_for_a_matching_process_of_another_user() {
+        let setup = Setup::new(Root::Me).await;
+        let authority = Authority::new(own_uid(), setup.logind.clone());
+        // A caller of another user than the test's, which isn't root.
+        let caller = Caller {
+            uid: OTHER_UID,
+            process: None,
+            name: setup.client.unique_name().unwrap().clone(),
+        };
+        // The test's process, passed with the uid that it runs as.
+        let subject =
+            Subject::new_for_pid(process::id(), None, Some(own_uid().cast_signed())).unwrap();
+
+        let result = authority
+            .agent_scope(&setup.client, &caller, &subject)
+            .await;
+
+        assert_eq!(result, Err(other_user()));
+    }
+
+    #[tokio::test]
+    async fn a_user_may_not_register_for_another_users_session_that_it_is_in() {
+        let setup = Setup::new(Root::Me).await;
+        let authority = Authority::new(own_uid(), setup.logind.clone());
+        // A process of another user than the test's in the test user's session, as `su` leaves
+        // one.
+        let caller = Caller {
+            uid: OTHER_UID,
+            process: Some(Process {
+                pid: process::id(),
+                start_time: proc::start_time(process::id()).unwrap(),
+            }),
+            name: setup.client.unique_name().unwrap().clone(),
+        };
+        let session = Subject::new_for_unix_session("c1");
+
+        let result = authority
+            .agent_scope(&setup.client, &caller, &session)
+            .await;
+
+        assert_eq!(result, Err(other_user()));
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_withdrawn_when_the_bus_cannot_be_asked() {
+        let setup = Setup::new(Root::Me).await;
+        let authority = Authority::new(own_uid(), setup.logind.clone());
+        let registration = register_for_c1(&authority, &setup.client).await;
+        // The connection that the bus is to be asked on.
+        let closed = setup.connect().await;
+        closed.clone().close().await.unwrap();
+        let owner = setup.client.unique_name().unwrap();
+
+        let result = authority
+            .withdraw_if_gone(&closed, registration, owner)
+            .await;
+
+        assert!(matches!(result, Err(Error::ZBus(_))), "{result:?}");
+        let c1 = ObjectPath::try_from(C1).unwrap();
+        assert!(authority.agents.for_session(&c1).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_agent_whose_caller_leaves_as_it_registers_is_withdrawn() {
+        let setup = Setup::new(Root::Me).await;
+        let authority = Authority::new(own_uid(), setup.logind.clone());
+        let leaving = setup.connect().await;
+        let name = leaving.unique_name().unwrap().clone();
+        let call = Message::method_call(PATH, "RegisterAuthenticationAgent")
+            .sender(&name)
+            .build(&())
+            .unwrap();
+        let watching = setup.connect().await;
+        // Once resolved, the caller leaves as its session is looked up, which logind tells only
+        // after the bus has let the caller's name go.
+        setup.logind_stall.arm(async move {
+            let dbus = DBusProxy::new(&watching).await.unwrap();
+            let mut left = pin!(
+                dbus.receive_name_owner_changed_with_args(&[(0, name.as_str()), (2, "")])
+                    .await
+                    .unwrap()
+            );
+            leaving.close().await.unwrap();
+            left.next().await.unwrap();
+        });
+        let emitter = SignalEmitter::new(&setup.client, PATH).unwrap();
+        let session = Subject::new_for_unix_session("c1");
+
+        let result = authority
+            .register_agent(
+                &call.header(),
+                &emitter,
+                &session,
+                AGENT_PATH.as_str(),
+                false,
+            )
+            .await;
+
+        assert_eq!(result, Err(Error::Failed("The caller left the bus".into())));
+        let c1 = ObjectPath::try_from(C1).unwrap();
+        assert!(authority.agents.for_session(&c1).is_none());
     }
 
     #[test]
@@ -373,6 +896,42 @@ mod tests {
             session: None,
         }
     }
+
+    /// Registers an agent at [`AGENT_PATH`] of `connection` for the session [`C1`] with
+    /// `authority`, past the checks of a call.
+    async fn register_for_c1(authority: &Authority, connection: &Connection) -> Registration {
+        let owner = connection.unique_name().unwrap().clone();
+        let proxy = AuthenticationAgentProxy::builder(connection)
+            .destination(owner.clone())
+            .path(AGENT_PATH)
+            .build()
+            .await
+            .unwrap();
+        let scope = Scope::Session(ObjectPath::try_from(C1).unwrap().into());
+        let path = AGENT_PATH.into();
+
+        authority
+            .agents
+            .register(scope, owner, path, own_uid(), false, proxy)
+            .unwrap()
+    }
+
+    /// polkitd's error for a subject of another user than the caller's.
+    fn other_user() -> Error {
+        Error::Failed("User of caller and user of subject differs.".into())
+    }
+
+    /// polkitd's error for a caller whose session it can't tell.
+    fn no_session() -> Error {
+        Error::Failed("Cannot determine session the caller is in".into())
+    }
+
+    /// The path of the agents that the tests register, which nothing serves.
+    const AGENT_PATH: ObjectPath<'static> =
+        ObjectPath::from_static_str_unchecked("/org/freedesktop/PolicyKit1/AuthenticationAgent");
+
+    /// The object path of the fake logind's session `c1`, which holds the test's process.
+    const C1: &str = "/org/freedesktop/login1/session/c1";
 
     /// The uid trusted as root.
     const ROOT: u32 = 0;

@@ -11,7 +11,7 @@ use authority::{Authority, NAME, PATH};
 use futures_util::StreamExt;
 use std::{env, pin::pin, process::ExitCode};
 use zbus::{
-    connection,
+    Connection, connection,
     fdo::{DBusProxy, RequestNameFlags},
 };
 
@@ -56,9 +56,29 @@ async fn serve(replace: bool) -> zbus::Result<()> {
         .serve_at(PATH, Authority::new(0, logind::NAME))
         .build()
         .await?;
+    // Before the name is requested, so that no agent registered through it leaves unseen.
+    let departures = DBusProxy::new(&connection)
+        .await?
+        .receive_name_owner_changed_with_args(&[(2, "")])
+        .await?;
+    let authority = connection.object_server().interface(PATH).await?;
 
+    // The departures are taken from here on, while the name is requested: the connection would
+    // stop reading, the replies included, if too many of them were left waiting.
+    tokio::select! {
+        result = authority::forget_departed(departures, &authority) => {
+            result.and_then(|()| Err(connection_lost()))
+        }
+        result = hold_name(&connection, replace) => result,
+    }
+}
+
+/// Requests the authority's name on `connection`, and holds it until it's lost.
+///
+/// Fails as [`serve`] does.
+async fn hold_name(connection: &Connection, replace: bool) -> zbus::Result<()> {
     // Before the request, so that no `NameLost` is missed.
-    let dbus = DBusProxy::new(&connection).await?;
+    let dbus = DBusProxy::new(connection).await?;
     let mut lost = pin!(dbus.receive_name_lost().await?);
 
     let mut flags = RequestNameFlags::ALLOW_REPLACEMENT | RequestNameFlags::DO_NOT_QUEUE;

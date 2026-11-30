@@ -109,6 +109,20 @@ pub fn unknown_kind(kind: &str) -> Error {
     Error::Failed(format!("{GETTING_SUBJECT}Unknown subject of kind `{kind}'").into())
 }
 
+/// Fails, as for a subject of it, if `process` has gone, or another process has its pid now.
+///
+/// For what was looked up by its pid elsewhere, such as its session: the pid was the process's
+/// throughout the lookup if it's still the process's after it, as a pid stays with its process
+/// until the process is reaped.
+pub fn ensure_unchanged(process: &Process) -> Result<(), Error> {
+    let start_time = proc::start_time(process.pid).map_err(|e| unread(process.pid, e))?;
+    if start_time != process.start_time {
+        return Err(replaced(process.pid));
+    }
+
+    Ok(())
+}
+
 /// Resolves a `unix-process` subject, through `/proc`.
 fn unix_process<P>(procfs: &mut P, subject: &Subject<'_>) -> Result<Resolved, Error>
 where

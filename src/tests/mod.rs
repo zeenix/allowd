@@ -4,14 +4,15 @@
 //! test` starts one where there's none) and share with each other and with whatever else is on
 //! it. So they own no well-known names, and address each other by unique name.
 
+mod agents;
 mod checks;
 mod fake_logind;
 pub mod fake_userdb;
 mod properties;
 mod stubs;
 
-use crate::authority::{Authority, PATH};
-use fake_logind::{FakeLogind, FakeSession, FakeUser};
+use crate::authority::{Authority, PATH, forget_departed};
+use fake_logind::{FakeLogind, FakeSession, FakeUser, Stall};
 use futures_util::StreamExt;
 use std::{
     fs,
@@ -22,7 +23,7 @@ use std::{
     pin::pin,
     process,
 };
-use zbus::{Connection, Message, connection, names::BusName, object_server::InterfaceRef};
+use zbus::{Connection, Message, fdo::DBusProxy, names::BusName, object_server::InterfaceRef};
 use zbus_polkit::policykit1::{AuthorityProxy, Subject};
 
 /// The uid that an authority under test trusts as root.
@@ -57,6 +58,8 @@ pub struct Setup {
     pub authority: InterfaceRef<Authority>,
     /// The name of the fake logind, to pass where logind's name goes.
     pub logind: BusName<'static>,
+    /// The stall of the fake logind's answers to `GetSessionByPID`.
+    pub logind_stall: Stall,
     server: Connection,
     /// Keeps the fake logind served.
     _logind: Connection,
@@ -72,6 +75,7 @@ impl Setup {
             Root::Nobody => u32::MAX,
         };
         assert_ne!(own_uid(), OTHER_UID, "the test runs as the other user");
+        let logind_stall = Stall::default();
         let fake_logind = FakeLogind::new(
             vec![
                 FakeSession {
@@ -97,23 +101,40 @@ impl Setup {
                     pids: vec![PID_OF_OTHER_USER],
                 },
             ],
+            logind_stall.clone(),
         )
         .serve()
         .await
         .unwrap();
         let logind = BusName::from(fake_logind.unique_name().unwrap().to_owned());
-        let server = connection::Builder::session()
-            .serve_at(PATH, Authority::new(root, logind.clone()))
-            .build()
+        let server = Connection::session().await.unwrap();
+        // Before the authority is served, so that no agent leaves unseen, and with the departures
+        // taken from then on, as `main` takes them before it requests the name that agents reach
+        // the authority at.
+        let departures = DBusProxy::new(&server)
+            .await
+            .unwrap()
+            .receive_name_owner_changed_with_args(&[(2, "")])
+            .await
+            .unwrap();
+        server
+            .object_server()
+            .at(PATH, Authority::new(root, logind.clone()))
             .await
             .unwrap();
         let authority = server.object_server().interface(PATH).await.unwrap();
+        tokio::spawn({
+            let authority = authority.clone();
+
+            async move { forget_departed(departures, &authority).await.unwrap() }
+        });
         let client = Connection::session().await.unwrap();
 
         Self {
             client,
             authority,
             logind,
+            logind_stall,
             server,
             _logind: fake_logind,
         }
@@ -121,7 +142,12 @@ impl Setup {
 
     /// A proxy of the authority, on the client.
     pub async fn proxy(&self) -> AuthorityProxy<'_> {
-        AuthorityProxy::builder(&self.client)
+        self.proxy_on(&self.client).await
+    }
+
+    /// A proxy of the authority, on `connection`.
+    pub async fn proxy_on(&self, connection: &Connection) -> AuthorityProxy<'_> {
+        AuthorityProxy::builder(connection)
             .destination(self.server.unique_name().unwrap().clone())
             .build()
             .await
