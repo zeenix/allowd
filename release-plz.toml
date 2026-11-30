@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 # Group the commits by their Conventional Commits type. The changelog sorts the groups by name.
 commit_parsers = [
+    # Features that users don't see, such as a module that other modules build on. Before `^feat`,
+    # as the first parser that matches a commit is the one that applies.
+    { message = "^feat\\(internal\\)", skip = true },
     { message = "^feat", group = "added" },
     { message = "^fix", group = "fixed" },
     { message = "^perf", group = "performance" },

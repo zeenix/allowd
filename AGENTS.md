@@ -12,7 +12,8 @@ the humans they work for. Above all:
   explanations, and lists of the files or items that changed.
 - **Commit messages follow the Conventional Commits**, with the description in lowercase, as
   `CONTRIBUTING.md` describes. Use `chore` for AI-workflow artifacts, such as design docs and
-  implementation plans, which keeps them out of the changelog.
+  implementation plans, and `feat(internal)` for features that users don't see, such as a module
+  that other modules build on, which keeps both out of the changelog.
 - **Disclose the AI's help in every commit**, with these trailers and no `Co-Authored-By`:
 
   ```

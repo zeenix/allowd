@@ -63,6 +63,8 @@ line of `Cargo.toml` or drop a comment that should have been removed, can skip t
   | `chore`    | Anything else, such as releases                  |               |
 
   Dependency updates are `chore(deps): ...`, which the changelog lists under Dependencies.
+  Features that users don't see, such as a module that other modules build on, are
+  `feat(internal): ...`, which the changelog leaves out.
 * Otherwise, please try your best to follow
   [these guidelines](https://handbook.gnome.org/development/commit-messages.html) for commit
   messages.
