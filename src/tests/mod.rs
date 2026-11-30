@@ -4,6 +4,7 @@
 //! test` starts one where there's none) and share with each other and with whatever else is on
 //! it. So they own no well-known names, and address each other by unique name.
 
+pub mod fake_userdb;
 mod properties;
 mod stubs;
 

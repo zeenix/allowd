@@ -1,6 +1,7 @@
 //! allowd, an authorization daemon that is compatible with polkit.
 
 mod authority;
+mod userdb;
 
 use authority::{Authority, NAME, PATH};
 use futures_util::StreamExt;
