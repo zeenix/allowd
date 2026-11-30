@@ -13,9 +13,9 @@ JavaScript engine, with policy rules that are simpler to write and to evaluate.
 
 ## Status
 
-allowd is in early development. It serves polkit's Authority interface, with stubs where it would
-decide anything: no one is authorized for anything. That's enough to see polkit's tools talk to it
-on a test machine (see [Trying it out](#trying-it-out)).
+allowd is in early development. It serves polkit's Authority interface, with hard-coded rules in
+place of polkit's, which is enough to try `pkexec` with it on a test machine (see
+[Trying it out](#trying-it-out)).
 
 ## The plan
 
@@ -33,9 +33,38 @@ cargo build --release
 
 ## Trying it out
 
-**Only on a test machine.** While allowd runs, it is the system's authority, and it authorizes no
-one, root included: whatever needs polkit's authorization is refused. It knows of no actions but
-pkexec's own, `org.freedesktop.policykit.exec`.
+**Only on a test machine.** While allowd runs, it is the system's authority: it applies hard-coded
+rules, and knows of no actions but pkexec's own, `org.freedesktop.policykit.exec`. Root is
+authorized; everyone else has to authenticate as an administrator, as polkit's default rules have
+it: as a member of the `wheel` group, or of the `sudo` group where there's no `wheel` group, or as
+root where the group has no members. allowd looks users and groups up through systemd-userdbd,
+which Fedora runs, while Debian and Ubuntu have it in a package of its own, `systemd-userdbd`.
+Without it, root alone is an administrator.
+
+allowd works with polkit's setuid `polkit-agent-helper-1`. zbus rejects any call to allowd that
+sends a subject's pidfd as a handle without attaching the file descriptor, as libpolkit does for
+every subject made from a pidfd. The socket-activated helper of polkit 127 and 128 sends its
+response that way, so authentication fails with it. Agents use that helper while its socket is
+active, so check whether it is:
+
+```bash
+systemctl is-active polkit-agent-helper.socket
+```
+
+If it isn't, agents use the setuid helper, and you can go on. If it is, check that the setuid
+helper is installed too: `ls -l` its path (typically `/usr/lib/polkit-1/polkit-agent-helper-1`)
+must show an `s` in the owner's permissions. If it is, make agents use it for the demo, and start
+the socket again afterwards:
+
+```bash
+sudo systemctl stop polkit-agent-helper.socket
+# ... the demo ...
+sudo systemctl start polkit-agent-helper.socket
+```
+
+If there's no setuid helper, the demo has to wait for polkit's fix of what the helper sends
+([pull request 662][polkit-662]). Don't stop the socket then: authentication would stop working
+altogether.
 
 Build allowd and install it where the `polkitd` user can run it, as the system bus only lets that
 user own `org.freedesktop.PolicyKit1`:
@@ -47,20 +76,21 @@ sudo systemctl stop polkit
 sudo -u polkitd /usr/local/libexec/allowd --replace
 ```
 
-`--replace` takes the name over from polkitd, which makes polkitd exit, should D-Bus activation
-have started it again in between. Without `--replace`, allowd exits with an error if the name is
-taken. Then, in another terminal:
+Authentication agents register with a new authority only once its name has been without an owner,
+which stopping polkit first sees to: a desktop's agent then registers with allowd as it starts.
+`--replace` takes the name over from polkitd, which makes polkitd exit, should D-Bus activation have
+started it again in between; the desktop's agent then doesn't register with allowd, and pkexec
+asks on the terminal itself, as over SSH. Without `--replace`, allowd exits with an error if the
+name is taken. Then, in another terminal:
 
 ```bash
-pkaction --verbose
-busctl --system get-property org.freedesktop.PolicyKit1 /org/freedesktop/PolicyKit1/Authority \
-    org.freedesktop.PolicyKit1.Authority BackendName
-pkcheck --action-id org.freedesktop.policykit.exec --process $$
 pkexec id
 ```
 
-`pkaction` lists pkexec's action, and `busctl` tells that the authority is allowd. `pkcheck` prints
-`Not authorized.`, and pkexec refuses to run `id`, as no one is authorized.
+From a terminal in a desktop session, the desktop's authentication agent asks for the password.
+Over SSH, there's no such agent, so pkexec asks on the terminal itself. Either way, it runs `id` as
+root once you've authenticated. The hard-coded rules apply to pkexec's own action like to any
+other. Interrupting pkexec while a desktop agent's dialog is up leaves the dialog up.
 
 Stop allowd with Ctrl+C. polkitd stays down until something next asks for
 `org.freedesktop.PolicyKit1`, which D-Bus activation then starts it for. To check, or to bring it
@@ -98,6 +128,7 @@ Additional funding is made available by the Swiss State Secretariat for Educatio
 Innovation (SERI).
 
 [polkit]: https://github.com/polkit-org/polkit
+[polkit-662]: https://github.com/polkit-org/polkit/pull/662
 [nlnet-policy]: https://nlnet.nl/foundation/policies/generativeAI/1.1/
 [Trifecta Tech Foundation]: https://trifectatech.org/
 [NGI0 Commons Fund]: https://nlnet.nl/commonsfund/
