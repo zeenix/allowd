@@ -53,7 +53,7 @@ async fn serve(replace: bool) -> zbus::Result<()> {
     // Served from the start, as allowd can be started by the very call it's to answer (D-Bus
     // activation): an object server added once the connection is up could miss that call.
     let connection = connection::Builder::system()
-        .serve_at(PATH, Authority)
+        .serve_at(PATH, Authority::new(0, logind::NAME))
         .build()
         .await?;
 

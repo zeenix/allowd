@@ -1,42 +1,14 @@
-//! Tests of the methods that allowd only stubs for now: checks, their cancellation, and
+//! Tests of the methods that allowd only stubs for now: the cancellation of checks, and
 //! authentication agents.
 
-use super::Setup;
+use super::{Root, Setup};
 use std::{collections::HashMap, process};
 use zbus::{ObjectPath, Variant};
-use zbus_polkit::policykit1::{CheckAuthorizationFlags, Error, Identity, Subject};
-
-#[tokio::test]
-async fn no_subject_is_authorized() {
-    let setup = Setup::new().await;
-    let proxy = setup.proxy().await;
-    let subject = Subject::new_for_pid(process::id(), None, None).unwrap();
-    let details = HashMap::new();
-
-    for flags in [
-        CheckAuthorizationFlags::empty(),
-        CheckAuthorizationFlags::ALLOW_USER_INTERACTION,
-    ] {
-        let result = proxy
-            .check_authorization(
-                &subject,
-                "org.freedesktop.policykit.exec",
-                &details,
-                flags,
-                "",
-            )
-            .await
-            .unwrap();
-
-        assert!(!result.is_authorized, "{flags:?}");
-        assert!(!result.is_challenge, "{flags:?}");
-        assert!(result.details.is_empty(), "{flags:?}");
-    }
-}
+use zbus_polkit::policykit1::{Error, Identity, Subject};
 
 #[tokio::test]
 async fn no_check_can_be_cancelled() {
-    let setup = Setup::new().await;
+    let setup = Setup::new(Root::Me).await;
 
     let result = setup
         .proxy()
@@ -52,7 +24,7 @@ async fn no_check_can_be_cancelled() {
 
 #[tokio::test]
 async fn agents_register_and_unregister() {
-    let setup = Setup::new().await;
+    let setup = Setup::new(Root::Me).await;
     let proxy = setup.proxy().await;
     let subject = Subject::new_for_pid(process::id(), None, None).unwrap();
     let options = HashMap::from([("fallback", Variant::from(true))]);
@@ -73,7 +45,7 @@ async fn agents_register_and_unregister() {
 
 #[tokio::test]
 async fn no_response_has_a_known_cookie() {
-    let setup = Setup::new().await;
+    let setup = Setup::new(Root::Me).await;
     let proxy = setup.proxy().await;
     let root = Identity::new_for_unix_user(0);
     let subject = Subject::new_for_pid(process::id(), None, None).unwrap();
