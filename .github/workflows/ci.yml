@@ -15,7 +15,13 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # dbus-daemon 1.16 reports the `ProcessFD` of its clients, which allowd takes their
+        # processes from. Ubuntu 24.04 has 1.14, which reports only their `ProcessID`, as older
+        # buses do.
+        os: [ubuntu-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -26,6 +32,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y dbus
+          # From 1.16, the bus reports the `ProcessFD` of its clients.
+          dbus-daemon --version
       - name: Run the tests
         run: dbus-run-session --config-file .github/dbus-session.conf -- cargo --locked test
       # The tests turn on the features that only the dev-dependencies ask for, such as zbus_polkit's
@@ -54,6 +62,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y dbus
+          # From 1.16, the bus reports the `ProcessFD` of its clients.
+          dbus-daemon --version
       - name: Run the tests with the MSRV
         run: dbus-run-session --config-file .github/dbus-session.conf -- cargo --locked test
 
